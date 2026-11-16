@@ -28,7 +28,11 @@ fun CourseAppNavigation() {
     // activity and both screens get the same instance. if each screen called
     // viewModel() inside its own composable() they would get separate ones,
     // and enrolling from the detail screen wouldn't show up on the dashboard
-    val viewModel: CourseViewModel = viewModel()
+    //
+    // HW5: the factory is needed now. The ViewModel's dependencies (the Room
+    // database and the DataStore) need a Context to build, so they are created
+    // once in CourseBadgeApplication and the factory hands them over.
+    val viewModel: CourseViewModel = viewModel(factory = CourseViewModel.Factory)
 
     NavHost(navController = navController, startDestination = CourseRoutes.DASHBOARD) {
 

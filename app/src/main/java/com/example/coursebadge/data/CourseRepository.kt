@@ -1,37 +1,84 @@
 package com.example.coursebadge.data
 
+import com.example.coursebadge.data.local.CourseDao
+import com.example.coursebadge.data.local.toDomain
+import com.example.coursebadge.data.local.toEntity
 import com.example.coursebadge.model.Course
 import com.example.coursebadge.network.ApiClient
 import com.example.coursebadge.network.CourseApiService
 import com.example.coursebadge.network.toDomain
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
-// Data layer. In HW3 the courses were a hard coded list in CourseData, now they
-// come from the network and this class is the only one that knows that. The
-// ViewModel asks for a List<Course> and it doesn't care if it came from
-// Retrofit, a database or a fake in a unit test.
+// What one emission of the local cache looks like: the catalog plus the two
+// pieces of per-student state that are stored alongside it. The ViewModel
+// copies these straight into CourseUiState, so the screens keep working with
+// the same sets of ids they have used since HW2.
+data class CachedCatalog(
+    val courses: List<Course> = emptyList(),
+    val enrolledCourseIds: Set<String> = emptySet(),
+    val satisfiedPrereqIds: Set<String> = emptySet()
+)
+
+// Requirement 3: offline-first repository
 //
-// The api is a constructor parameter so the unit tests can pass a fake
-// CourseApiService instead of making real network calls.
+// HW4 had one method, fetchCourses(), and the ViewModel displayed whatever it
+// returned. That meant no network, no courses. HW5 splits it in two:
+//
+//   observeCourses()  - a Flow out of Room. This is the ONLY thing the UI ever
+//                       reads, online or offline.
+//   refreshCourses()  - downloads the catalog and writes it into Room. It
+//                       returns Unit, not a list: the new data reaches the
+//                       screen because Room re-emits, not because the caller
+//                       passed it along.
+//
+// That is the whole offline-first idea. The database is the single source of
+// truth and the network is just something that updates it, so a failed
+// request leaves the last good catalog on screen instead of an empty list.
 class CourseRepository(
+    private val dao: CourseDao,
     private val api: CourseApiService = ApiClient.instance,
     private val simulatedLatencyMs: Long = DEMO_LATENCY_MS
 ) {
 
-    // It is a suspend function, so it waits for the network without blocking a
-    // thread. The ViewModel calls it inside withContext(Dispatchers.IO), that way
-    // the request and the JSON mapping both run off the main thread.
-    // Errors are not caught here on purpose, they go up to the ViewModel, which
-    // is the one that decides what message to show.
-    suspend fun fetchCourses(): List<Course> {
+    // Requirement 4: the UI renders from this. Room emits once when it is
+    // collected and again on every write to courses_table, so enrolling in a
+    // course updates the list, the credit tally and the badge without the
+    // ViewModel pushing anything.
+    fun observeCourses(): Flow<CachedCatalog> = dao.getAllCourses().map { entities ->
+        CachedCatalog(
+            courses = entities.map { it.toDomain() },
+            enrolledCourseIds = entities.filter { it.isEnrolled }.map { it.id }.toSet(),
+            satisfiedPrereqIds = entities.filter { it.isPrereqSatisfied }.map { it.id }.toSet()
+        )
+    }
+
+    // Downloads the catalog and caches it. Still a suspend function and still
+    // throws on failure, so the ViewModel's try/catch from HW4 is unchanged:
+    // it catches the exception, shows the message, and whatever Room already
+    // holds stays on the screen underneath.
+    suspend fun refreshCourses() {
         if (simulatedLatencyMs > 0) {
-            // delay() suspends the coroutine, it doesn't block the thread like Thread.sleep()
+            // delay() suspends the coroutine, it doesn't block the thread
             delay(simulatedLatencyMs)
         }
-        // DTO -> domain. mapNotNull drops any course that came back without an
-        // id, code or title, instead of failing the whole catalog.
-        return api.fetchCourses().mapNotNull { it.toDomain() }
+        // DTO -> domain -> entity. mapNotNull drops any course that came back
+        // without an id, code or title instead of failing the whole catalog.
+        val remote = api.fetchCourses().mapNotNull { it.toDomain()?.toEntity() }
+        // cacheCatalog (not a bare insert) is what keeps the student's
+        // enrollments across a refresh - see the comment on it in CourseDao
+        dao.cacheCatalog(remote)
     }
+
+    suspend fun setEnrolled(courseId: String, isEnrolled: Boolean) =
+        dao.updateEnrollment(courseId, isEnrolled)
+
+    suspend fun setPrereqSatisfied(courseId: String, isSatisfied: Boolean) =
+        dao.updatePrereqSatisfied(courseId, isSatisfied)
+
+    // Called when the global override switch is turned off
+    suspend fun unenrollCoursesMissingPrereqs() = dao.unenrollCoursesMissingPrereqs()
 
     companion object {
         // GitHub answers in a few hundred ms, which is too fast to even see the

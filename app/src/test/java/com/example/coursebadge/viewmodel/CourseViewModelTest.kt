@@ -1,6 +1,10 @@
 package com.example.coursebadge.viewmodel
 
 import com.example.coursebadge.data.CourseRepository
+import com.example.coursebadge.data.local.CourseDao
+import com.example.coursebadge.data.local.CourseEntity
+import com.example.coursebadge.data.preferences.UserPreferences
+import com.example.coursebadge.data.preferences.UserPreferencesRepository
 import com.example.coursebadge.network.CourseApiService
 import com.example.coursebadge.network.CourseDto
 import com.example.coursebadge.network.InstructorDto
@@ -9,6 +13,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -41,11 +48,15 @@ class CourseViewModelTest {
     private val ioDispatcher = StandardTestDispatcher(scheduler, name = "io")
 
     private lateinit var api: FakeCourseApi
+    private lateinit var dao: FakeCourseDao
+    private lateinit var prefs: FakeUserPreferencesRepository
 
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
         api = FakeCourseApi()
+        dao = FakeCourseDao()
+        prefs = FakeUserPreferencesRepository()
     }
 
     @After
@@ -54,7 +65,8 @@ class CourseViewModelTest {
     }
 
     private fun createViewModel() = CourseViewModel(
-        repository = CourseRepository(api = api, simulatedLatencyMs = 0),
+        repository = CourseRepository(dao = dao, api = api, simulatedLatencyMs = 0),
+        userPreferences = prefs,
         ioDispatcher = ioDispatcher
     )
 
@@ -66,7 +78,7 @@ class CourseViewModelTest {
         }
         val vm = createViewModel()
 
-        // First load, nothing is on the screen yet so it shows the full screen spinner
+        // First load, nothing is cached yet so it shows the full screen spinner
         runCurrent()
         assertTrue(vm.uiState.value.showFullScreenLoading)
         assertFalse(vm.uiState.value.showLoadingOverlay)
@@ -203,6 +215,7 @@ class CourseViewModelTest {
         advanceUntilIdle()
         vm.toggleCourseEnrollment("et101")
         vm.toggleCourseEnrollment("cs272")
+        advanceUntilIdle()
         assertEquals(7, vm.uiState.value.totalCredits)
 
         // The server stops offering cs272
@@ -224,8 +237,118 @@ class CourseViewModelTest {
         advanceUntilIdle()
 
         vm.onSearchQueryChanged("ET483")
+        advanceUntilIdle()
 
         assertEquals(listOf("et483"), vm.uiState.value.visibleCourses.map { it.id })
+    }
+
+    // ---- HW5: offline-first and persistence ----
+
+    @Test
+    fun `cached courses render when the very first request fails offline`() = runTest(scheduler) {
+        // A previous run of the app already filled the cache
+        dao.seed(entity("et101"), entity("et483"))
+        api.responder = { throw UnknownHostException() }
+
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        // This is the whole point of offline-first: the request failed, but the
+        // UI reads from Room, so the courses are still there
+        assertEquals(2, state.courses.size)
+        assertFalse(state.showFullScreenError)
+        assertTrue(state.showErrorSnackbar)
+    }
+
+    @Test
+    fun `the UI reads from Room, not from the network response`() = runTest(scheduler) {
+        api.responder = { listOf(courseDto("et101")) }
+        val vm = createViewModel()
+        advanceUntilIdle()
+        assertEquals(1, vm.uiState.value.courses.size)
+
+        // Nothing calls the ViewModel here. A write straight into the database
+        // has to reach the screen on its own, through the Flow.
+        dao.seed(entity("et101"), entity("et483"), entity("et310"))
+        advanceUntilIdle()
+
+        assertEquals(3, vm.uiState.value.courses.size)
+    }
+
+    @Test
+    fun `enrollment is written to the database, not just to memory`() = runTest(scheduler) {
+        api.responder = { listOf(courseDto("et101")) }
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.toggleCourseEnrollment("et101")
+        advanceUntilIdle()
+
+        assertTrue(dao.rowsNow().single { it.id == "et101" }.isEnrolled)
+        assertEquals(setOf("et101"), vm.uiState.value.enrolledCourseIds)
+    }
+
+    @Test
+    fun `the saved search query is restored at startup`() = runTest(scheduler) {
+        prefs.current.value = UserPreferences(searchQuery = "virtual")
+        api.responder = {
+            listOf(courseDto("et555", title = "Virtualization"), courseDto("et101"))
+        }
+
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals("virtual", state.searchQuery)
+        assertEquals(listOf("et555"), state.visibleCourses.map { it.id })
+    }
+
+    @Test
+    fun `the override switch is persisted and restored`() = runTest(scheduler) {
+        api.responder = { listOf(courseDto("et483", prerequisite = "E T 382")) }
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.togglePrerequisiteBypass(true)
+        advanceUntilIdle()
+
+        assertTrue("the switch must be written to DataStore", prefs.current.value.overridePrereqs)
+        assertTrue(vm.uiState.value.overridePrereqs)
+
+        // A new ViewModel is what a cold start looks like: the stored
+        // preference has to come back on its own
+        val restarted = createViewModel()
+        advanceUntilIdle()
+        assertTrue(restarted.uiState.value.overridePrereqs)
+    }
+
+    @Test
+    fun `turning the override off unenrolls the courses that needed it`() = runTest(scheduler) {
+        api.responder = {
+            listOf(
+                courseDto("et101"),                                  // no prerequisite
+                courseDto("et483", prerequisite = "E T 382"),        // needs the override
+                courseDto("et362", prerequisite = "E T 182")         // marked satisfied below
+            )
+        }
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.togglePrerequisiteBypass(true)
+        advanceUntilIdle()
+        vm.togglePrerequisiteStatus("et362")
+        advanceUntilIdle()
+        listOf("et101", "et483", "et362").forEach { vm.toggleCourseEnrollment(it) }
+        advanceUntilIdle()
+        assertEquals(setOf("et101", "et483", "et362"), vm.uiState.value.enrolledCourseIds)
+
+        vm.togglePrerequisiteBypass(false)
+        advanceUntilIdle()
+
+        // et483 was only allowed by the override, so it goes. et101 has no
+        // prerequisite and et362 was marked satisfied, so both stay.
+        assertEquals(setOf("et101", "et362"), vm.uiState.value.enrolledCourseIds)
     }
 
     // Fake Retrofit service with no network. It records how many times it was
@@ -242,16 +365,86 @@ class CourseViewModelTest {
         }
     }
 
+    // In-memory stand-in for Room. The rows live in a MutableStateFlow, so
+    // getAllCourses() behaves like the real thing and re-emits after a write.
+    // cacheCatalog() is not overridden on purpose: it has a real body in
+    // CourseDao, so these tests exercise the actual merge logic.
+    private class FakeCourseDao : CourseDao() {
+        private val rows = MutableStateFlow<List<CourseEntity>>(emptyList())
+
+        fun seed(vararg entities: CourseEntity) {
+            rows.value = entities.toList()
+        }
+
+        fun rowsNow(): List<CourseEntity> = rows.value
+
+        override fun getAllCourses(): Flow<List<CourseEntity>> =
+            rows.map { list -> list.sortedBy { it.courseCode } }
+
+        override suspend fun getCourse(courseId: String): CourseEntity? =
+            rows.value.find { it.id == courseId }
+
+        override suspend fun insertAll(courses: List<CourseEntity>) {
+            val incoming = courses.associateBy { it.id }
+            rows.value = rows.value.filterNot { it.id in incoming } + courses
+        }
+
+        override suspend fun updateEnrollment(courseId: String, isEnrolled: Boolean) {
+            rows.value = rows.value.map {
+                if (it.id == courseId) it.copy(isEnrolled = isEnrolled) else it
+            }
+        }
+
+        override suspend fun updatePrereqSatisfied(courseId: String, isSatisfied: Boolean) {
+            rows.value = rows.value.map {
+                if (it.id == courseId) it.copy(isPrereqSatisfied = isSatisfied) else it
+            }
+        }
+
+        override suspend fun unenrollCoursesMissingPrereqs() {
+            rows.value = rows.value.map {
+                if (it.isEnrolled && it.prerequisite != null && !it.isPrereqSatisfied) {
+                    it.copy(isEnrolled = false)
+                } else {
+                    it
+                }
+            }
+        }
+
+        override suspend fun deleteCoursesNotIn(idsToKeep: List<String>) {
+            rows.value = rows.value.filter { it.id in idsToKeep }
+        }
+
+        override suspend fun deleteAll() {
+            rows.value = emptyList()
+        }
+    }
+
+    private class FakeUserPreferencesRepository : UserPreferencesRepository {
+        val current = MutableStateFlow(UserPreferences())
+
+        override val preferences: Flow<UserPreferences> = current
+
+        override suspend fun setOverridePrereqs(enabled: Boolean) {
+            current.value = current.value.copy(overridePrereqs = enabled)
+        }
+
+        override suspend fun setSearchQuery(query: String) {
+            current.value = current.value.copy(searchQuery = query)
+        }
+    }
+
     private companion object {
         fun courseDto(
             id: String,
             code: String = id.uppercase(),
             credits: Int = 3,
-            prerequisite: String? = null
+            prerequisite: String? = null,
+            title: String = "Course $id"
         ) = CourseDto(
             id = id,
             courseCode = code,
-            title = "Course $id",
+            title = title,
             creditHours = credits,
             prerequisite = prerequisite,
             tags = listOf("Tag"),
@@ -259,6 +452,31 @@ class CourseViewModelTest {
             schedule = "",
             location = "",
             instructor = InstructorDto("Prof", "Title", "p@nmsu.edu", "")
+        )
+
+        fun entity(
+            id: String,
+            code: String = id.uppercase(),
+            credits: Int = 3,
+            prerequisite: String? = null,
+            isEnrolled: Boolean = false,
+            isPrereqSatisfied: Boolean = false
+        ) = CourseEntity(
+            id = id,
+            courseCode = code,
+            title = "Course $id",
+            credits = credits,
+            instructor = "Prof",
+            prerequisite = prerequisite,
+            tags = listOf("Tag"),
+            description = "",
+            schedule = "",
+            location = "",
+            instructorTitle = "Title",
+            instructorEmail = "p@nmsu.edu",
+            instructorImageUrl = "",
+            isEnrolled = isEnrolled,
+            isPrereqSatisfied = isPrereqSatisfied
         )
     }
 }

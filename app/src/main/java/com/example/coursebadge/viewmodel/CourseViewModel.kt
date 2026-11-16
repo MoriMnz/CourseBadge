@@ -1,8 +1,13 @@
 package com.example.coursebadge.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.coursebadge.CourseBadgeApplication
 import com.example.coursebadge.data.CourseRepository
+import com.example.coursebadge.data.preferences.UserPreferencesRepository
 import com.example.coursebadge.model.Course
 import com.example.coursebadge.model.matchesQuery
 import com.google.gson.JsonParseException
@@ -11,8 +16,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -21,25 +29,25 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.UnknownHostException
 
-// Requirement 2: UI state
+// UI state
 
-// Same idea as HW3, one immutable object with everything the screens need.
-// For HW4 we added the network state: courses starts empty (since they come
-// from the server now); isLoading is true while a request is running; and
-// finally errorMessage, which holds a readable message when the last request
-// failed.
+// Unchanged in shape from HW4, so every screen, component and preview written
+// for HW3/HW4 still works. What changed is where the values come from: courses,
+// enrolledCourseIds and satisfiedPrereqIds are now read out of Room, and
+// overridePrereqs and searchQuery out of DataStore. isLoading and errorMessage
+// are the only ones that are still purely in memory, which is correct - a
+// spinner is about the request happening right now, there is nothing to persist.
 data class CourseUiState(
     val courses: List<Course> = emptyList(),
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
     val searchQuery: String = "",
     val enrolledCourseIds: Set<String> = emptySet(),
-    // Kept from HW2/HW3 so the prerequisites and the override still work
     val overridePrereqs: Boolean = false,
     val satisfiedPrereqIds: Set<String> = emptySet()
 ) {
-    // Derived values, these are recalculated every time a new copy is made, so
-    // they can't get out of sync with the fields above
+    // Derived values, recalculated every time a new copy is made, so they can't
+    // get out of sync with the fields above
 
     val visibleCourses: List<Course> = courses.filter { it.matchesQuery(searchQuery) }
 
@@ -47,12 +55,12 @@ data class CourseUiState(
 
     val totalCredits: Int = enrolledCourses.sumOf { it.credits }
 
-    // Which loading/error UI to show. This is decided here and not in the
-    // composables, so the screen only has to read a Boolean. If nothing was
-    // downloaded yet, it shows a full screen spinner or a full screen error; if
-    // the courses are already on screen, it keeps showing them, with a centered
-    // spinner on top while reloading and a Snackbar if the reload fails. Either
-    // way, whenever isLoading is true there is a spinner in the center.
+    // Which loading/error UI to show. Decided here and not in the composables,
+    // so the screen only has to read a Boolean. With the Room cache in place
+    // the full screen spinner and the full screen error are now only reachable
+    // on a genuinely first run (nothing downloaded yet, on this install);
+    // after that there are always courses, so a failed refresh falls through
+    // to the Snackbar and the cached list stays readable underneath.
     val hasCourses: Boolean get() = courses.isNotEmpty()
     val showFullScreenLoading: Boolean get() = isLoading && !hasCourses
     val showLoadingOverlay: Boolean get() = isLoading && hasCourses
@@ -71,133 +79,191 @@ data class CourseUiState(
     fun canEnroll(course: Course): Boolean = isPrereqSatisfied(course)
 }
 
-// The ViewModel is still the single source of truth. What is new in HW4 is that
-// it starts the network request, moves it to a background thread, and turns
-// the result (or the exception) into state that the UI can show.
+// Just the part of the state that is about the request in flight. Keeping it
+// separate from CourseUiState is what lets the rest of the state come straight
+// out of Room and DataStore instead of being copied into a mutable field.
+private data class NetworkState(
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null
+)
+
+// Requirement 3: the ViewModel combines the local database, the stored
+// preferences and the in-memory network state into one CourseUiState.
 //
-// The constructor parameters have default values, so viewModel() can still
-// create it with no arguments, and the unit tests can pass a fake repository
-// and a test dispatcher.
+// The important change from HW4 is the direction of the data. Before, the
+// ViewModel downloaded a list and held it. Now it never holds the catalog at
+// all: it tells the repository to refresh, the repository writes to Room, and
+// Room pushes the new rows back up through observeCourses(). The same is true
+// for a toggle, the ViewModel writes to the database and waits for the Flow,
+// it does not update any local copy. One source of truth, so the screen and
+// the stored data can never disagree.
 class CourseViewModel(
-    private val repository: CourseRepository = CourseRepository(),
+    private val repository: CourseRepository,
+    private val userPreferences: UserPreferencesRepository,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(CourseUiState())
-    val uiState: StateFlow<CourseUiState> = _uiState.asStateFlow()
+    private val _networkState = MutableStateFlow(NetworkState())
 
-    // The request that is running right now (if there is one)
+    // The search box is kept here rather than read back out of DataStore on
+    // every keystroke. A DataStore write is a file write: routing each
+    // character through disk and back makes the field lag behind the keyboard.
+    // So this holds the live value, it is seeded from DataStore once at
+    // startup (below), and every change is also written to DataStore so it is
+    // still there on the next launch.
+    private val _searchQuery = MutableStateFlow("")
+
+    val uiState: StateFlow<CourseUiState> = combine(
+        repository.observeCourses(),
+        userPreferences.preferences,
+        _networkState,
+        _searchQuery
+    ) { cached, prefs, network, query ->
+        CourseUiState(
+            courses = cached.courses,
+            isLoading = network.isLoading,
+            errorMessage = network.errorMessage,
+            searchQuery = query,
+            enrolledCourseIds = cached.enrolledCourseIds,
+            overridePrereqs = prefs.overridePrereqs,
+            satisfiedPrereqIds = cached.satisfiedPrereqIds
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        // Eagerly, so uiState.value is correct from the moment the ViewModel
+        // exists. WhileSubscribed would stop combining whenever no screen is
+        // collecting, which during a rotation means the first frame after the
+        // new Activity attaches would show the initial empty state for an
+        // instant before Room re-emits.
+        started = SharingStarted.Eagerly,
+        initialValue = CourseUiState()
+    )
+
     private var loadJob: Job? = null
 
     init {
-        // The catalog is downloaded once, when the ViewModel is created. When the
-        // phone rotates the same ViewModel is reused, so it doesn't download it again.
+        // Restore the saved search text once. first() takes the current value
+        // from DataStore and stops collecting, which is what we want here -
+        // after this the local flow is in charge.
+        viewModelScope.launch {
+            _searchQuery.value = userPreferences.preferences.first().searchQuery
+        }
+        // Then go and get a fresh catalog. If this fails the screen is not
+        // empty: whatever Room cached on a previous run is already showing.
         loadCourses()
     }
 
-    // Requirement 2: coroutine + Dispatchers.IO + try/catch/finally.
-    // This is used for the first load, the Retry button, the Snackbar action,
-    // the refresh icon and pull to refresh.
+    // Coroutine + Dispatchers.IO + try/catch/finally, same as HW4. Used for the
+    // first load, the Retry button, the Snackbar action, the refresh icon and
+    // pull to refresh.
     fun loadCourses() {
-        // If a request is already running (like a double tap on Retry, or a pull
-        // to refresh while it's loading) we don't start a second one
+        // If a request is already running (a double tap on Retry, or a pull to
+        // refresh while it's loading) we don't start a second one
         if (loadJob?.isActive == true) return
 
-        // viewModelScope is tied to the ViewModel's lifecycle. If the user
-        // leaves and the ViewModel is cleared, the request gets cancelled
-        // automatically, so there are no leaks and no updates to a screen that
-        // is already gone.
         loadJob = viewModelScope.launch {
-            // This part runs on the main thread, and the UI shows the spinner
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            _networkState.update { it.copy(isLoading = true, errorMessage = null) }
             try {
-                // The network call and the JSON -> Course mapping run on the IO
-                // thread pool, that way the main thread stays free to draw the
-                // spinner. When it finishes, the coroutine goes back to main.
-                val courses = withContext(ioDispatcher) {
-                    repository.fetchCourses()
+                // The request, the JSON parsing and the database write all run
+                // on the IO pool, so the main thread stays free to draw.
+                withContext(ioDispatcher) {
+                    repository.refreshCourses()
                 }
-                _uiState.update { state ->
-                    val ids = courses.map { it.id }.toSet()
-                    state.copy(
-                        courses = courses,
-                        // If a course was removed from the server, we drop it
-                        // from the enrolled/satisfied sets too, so the badge
-                        // count doesn't include courses that don't exist anymore
-                        enrolledCourseIds = state.enrolledCourseIds intersect ids,
-                        satisfiedPrereqIds = state.satisfiedPrereqIds intersect ids
-                    )
-                }
+                // Nothing to assign here. The new rows are in Room, and the
+                // Flow above has already pushed them into uiState.
             } catch (e: CancellationException) {
                 // Cancellation is not an error, it has to be rethrown so the
                 // coroutine actually stops.
                 throw e
             } catch (e: Exception) {
-                // No internet, a timeout, an HTTP error or bad JSON. The old list
-                // (if there was one) stays on screen and only the message is set.
-                _uiState.update { it.copy(errorMessage = e.toUserMessage()) }
+                // Offline, timeout, HTTP error or bad JSON. The cached catalog
+                // stays on screen and only the message is set.
+                _networkState.update { it.copy(errorMessage = e.toUserMessage()) }
             } finally {
-                // This runs on success and also on failure, so the spinner can
-                // never get stuck on the screen.
-                _uiState.update { it.copy(isLoading = false) }
+                // Runs on success and on failure, so the spinner can never get
+                // stuck on the screen.
+                _networkState.update { it.copy(isLoading = false) }
             }
         }
     }
 
-    // The Snackbar calls this after it is dismissed, so the same message is
-    // not shown again on the next recomposition/rotation.
+    // The Snackbar calls this after it is dismissed, so the same message is not
+    // shown again on the next recomposition/rotation.
     fun onErrorMessageShown() {
-        _uiState.update { it.copy(errorMessage = null) }
+        _networkState.update { it.copy(errorMessage = null) }
     }
 
     fun onSearchQueryChanged(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
+        // Update the UI immediately, persist in the background
+        _searchQuery.value = query
+        viewModelScope.launch { userPreferences.setSearchQuery(query) }
     }
 
     fun togglePrerequisiteBypass(bypass: Boolean) {
-        _uiState.update { state ->
-            if (bypass) {
-                state.copy(overridePrereqs = true)
-            } else {
-                // when the override is turned off, the courses that were only
-                // allowed because of the override get unenrolled
-                val stillAllowed = state.enrolledCourseIds.filterTo(mutableSetOf()) { id ->
-                    val course = state.findCourse(id)
-                    course?.prerequisite == null || id in state.satisfiedPrereqIds
+        viewModelScope.launch {
+            userPreferences.setOverridePrereqs(bypass)
+            if (!bypass) {
+                // Turning the override off unenrolls the courses that were only
+                // allowed because of it. This is one UPDATE in the DAO rather
+                // than a filter over the in-memory set, so the rule is applied
+                // to the stored data and can't be lost on the next launch.
+                withContext(ioDispatcher) {
+                    repository.unenrollCoursesMissingPrereqs()
                 }
-                state.copy(overridePrereqs = false, enrolledCourseIds = stillAllowed)
             }
         }
     }
 
     fun togglePrerequisiteStatus(courseId: String) {
-        _uiState.update { state ->
-            if (courseId in state.satisfiedPrereqIds) {
-                // prerequisite is missing again, so unenroll too, unless the
-                // override is still covering it
-                val enrolled = if (state.overridePrereqs) state.enrolledCourseIds
-                else state.enrolledCourseIds - courseId
-                state.copy(
-                    satisfiedPrereqIds = state.satisfiedPrereqIds - courseId,
-                    enrolledCourseIds = enrolled
-                )
-            } else {
-                state.copy(satisfiedPrereqIds = state.satisfiedPrereqIds + courseId)
+        val state = uiState.value
+        val course = state.findCourse(courseId) ?: return
+        val wasSatisfied = courseId in state.satisfiedPrereqIds
+
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                repository.setPrereqSatisfied(courseId, !wasSatisfied)
+                // The prerequisite is missing again, so the enrollment it
+                // allowed goes away too, unless the global override is still
+                // covering this course.
+                if (wasSatisfied && !state.overridePrereqs && course.prerequisite != null) {
+                    repository.setEnrolled(courseId, false)
+                }
             }
         }
     }
 
     fun toggleCourseEnrollment(courseId: String) {
-        _uiState.update { state ->
-            val course = state.findCourse(courseId) ?: return@update state
-            when {
-                state.isEnrolled(course) ->
-                    state.copy(enrolledCourseIds = state.enrolledCourseIds - courseId)
-                // the button is already disabled in the UI, but the rule is
-                // checked here too, so the guard doesn't depend on the screen
-                state.canEnroll(course) ->
-                    state.copy(enrolledCourseIds = state.enrolledCourseIds + courseId)
-                else -> state
+        val state = uiState.value
+        val course = state.findCourse(courseId) ?: return
+
+        val newValue = when {
+            state.isEnrolled(course) -> false
+            // The button is already disabled in the UI, but the rule is checked
+            // here too, so the guard doesn't depend on the screen.
+            state.canEnroll(course) -> true
+            else -> return
+        }
+
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                repository.setEnrolled(courseId, newValue)
+            }
+        }
+    }
+
+    companion object {
+        // Manual dependency injection. viewModel() can't call the constructor
+        // itself anymore, because the repository needs a Context to open the
+        // database, so this factory pulls the already-built repositories off
+        // the Application and hands them over.
+        val Factory: ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                val app = this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
+                        as CourseBadgeApplication
+                CourseViewModel(
+                    repository = app.container.courseRepository,
+                    userPreferences = app.container.userPreferencesRepository
+                )
             }
         }
     }
