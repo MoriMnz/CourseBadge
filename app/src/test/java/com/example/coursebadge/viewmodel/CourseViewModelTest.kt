@@ -203,6 +203,7 @@ class CourseViewModelTest {
         assertFalse(state.showFullScreenError)
 
         vm.onErrorMessageShown()
+        runCurrent()
         assertNull(vm.uiState.value.errorMessage)
     }
 
@@ -494,6 +495,18 @@ class CourseViewModelTest {
         override suspend fun updatePrereqSatisfied(courseId: String, isSatisfied: Boolean) {
             rows.value = rows.value.map {
                 if (it.id == courseId) it.copy(isPrereqSatisfied = isSatisfied) else it
+            }
+        }
+
+        override suspend fun updatePhotoPath(courseId: String, photoPath: String?) {
+            rows.value = rows.value.map {
+                if (it.id == courseId) it.copy(photoPath = photoPath) else it
+            }
+        }
+
+        override suspend fun updateCheckedIn(courseId: String, isCheckedIn: Boolean) {
+            rows.value = rows.value.map {
+                if (it.id == courseId) it.copy(isCheckedIn = isCheckedIn) else it
             }
         }
 

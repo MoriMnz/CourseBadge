@@ -77,6 +77,8 @@
 # The preference keys are built from string literals, which R8 keeps, but the
 # generated Preferences protobuf classes are reached reflectively.
 -keep class androidx.datastore.*.** { *; }
+# our own prefs repo, where the key names live
+-keep class com.example.coursebadge.data.preferences.** { *; }
 -keep class com.google.protobuf.** { *; }
 -dontwarn com.google.protobuf.**
 
