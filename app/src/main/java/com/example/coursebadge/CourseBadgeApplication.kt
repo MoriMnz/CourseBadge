@@ -6,6 +6,8 @@ import com.example.coursebadge.data.CourseRepository
 import com.example.coursebadge.data.local.AppDatabase
 import com.example.coursebadge.data.preferences.DataStoreUserPreferencesRepository
 import com.example.coursebadge.data.preferences.UserPreferencesRepository
+import com.example.coursebadge.utils.LocationHelper
+import com.example.coursebadge.utils.PhotoStorage
 
 // Manual dependency injection container.
 //
@@ -20,6 +22,10 @@ import com.example.coursebadge.data.preferences.UserPreferencesRepository
 interface AppContainer {
     val courseRepository: CourseRepository
     val userPreferencesRepository: UserPreferencesRepository
+    // HW6: both need a Context, so they are built here for the same reason the
+    // repositories are
+    val locationHelper: LocationHelper
+    val photoStorage: PhotoStorage
 }
 
 class DefaultAppContainer(private val context: Context) : AppContainer {
@@ -34,6 +40,10 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     override val userPreferencesRepository: UserPreferencesRepository by lazy {
         DataStoreUserPreferencesRepository(context)
     }
+
+    override val locationHelper: LocationHelper by lazy { LocationHelper(context) }
+
+    override val photoStorage: PhotoStorage by lazy { PhotoStorage(context) }
 }
 
 // Registered in AndroidManifest.xml with android:name=".CourseBadgeApplication".

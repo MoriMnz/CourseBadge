@@ -18,7 +18,10 @@ import kotlinx.coroutines.flow.map
 data class CachedCatalog(
     val courses: List<Course> = emptyList(),
     val enrolledCourseIds: Set<String> = emptySet(),
-    val satisfiedPrereqIds: Set<String> = emptySet()
+    val satisfiedPrereqIds: Set<String> = emptySet(),
+    // HW6: course id -> absolute path of the attached verification photo
+    val photoPaths: Map<String, String> = emptyMap(),
+    val checkedInCourseIds: Set<String> = emptySet()
 )
 
 // Requirement 3: offline-first repository
@@ -50,7 +53,9 @@ class CourseRepository(
         CachedCatalog(
             courses = entities.map { it.toDomain() },
             enrolledCourseIds = entities.filter { it.isEnrolled }.map { it.id }.toSet(),
-            satisfiedPrereqIds = entities.filter { it.isPrereqSatisfied }.map { it.id }.toSet()
+            satisfiedPrereqIds = entities.filter { it.isPrereqSatisfied }.map { it.id }.toSet(),
+            photoPaths = entities.mapNotNull { e -> e.photoPath?.let { e.id to it } }.toMap(),
+            checkedInCourseIds = entities.filter { it.isCheckedIn }.map { it.id }.toSet()
         )
     }
 
@@ -79,6 +84,13 @@ class CourseRepository(
 
     // Called when the global override switch is turned off
     suspend fun unenrollCoursesMissingPrereqs() = dao.unenrollCoursesMissingPrereqs()
+
+    // HW6
+    suspend fun setPhotoPath(courseId: String, photoPath: String?) =
+        dao.updatePhotoPath(courseId, photoPath)
+
+    suspend fun setCheckedIn(courseId: String, isCheckedIn: Boolean) =
+        dao.updateCheckedIn(courseId, isCheckedIn)
 
     companion object {
         // GitHub answers in a few hundred ms, which is too fast to even see the

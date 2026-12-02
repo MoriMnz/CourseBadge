@@ -1,5 +1,6 @@
 package com.example.coursebadge.viewmodel
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -10,6 +11,9 @@ import com.example.coursebadge.data.CourseRepository
 import com.example.coursebadge.data.preferences.UserPreferencesRepository
 import com.example.coursebadge.model.Course
 import com.example.coursebadge.model.matchesQuery
+import com.example.coursebadge.utils.CheckInResult
+import com.example.coursebadge.utils.LocationHelper
+import com.example.coursebadge.utils.PhotoStorage
 import com.google.gson.JsonParseException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -28,6 +32,7 @@ import retrofit2.HttpException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.UnknownHostException
+import kotlin.math.roundToInt
 
 // UI state
 
@@ -44,7 +49,14 @@ data class CourseUiState(
     val searchQuery: String = "",
     val enrolledCourseIds: Set<String> = emptySet(),
     val overridePrereqs: Boolean = false,
-    val satisfiedPrereqIds: Set<String> = emptySet()
+    val satisfiedPrereqIds: Set<String> = emptySet(),
+    // HW6: device features. photoPaths and checkedInCourseIds come out of Room
+    // like the sets above; the two below are transient UI feedback for the
+    // check-in that is happening right now, so they stay in memory.
+    val photoPaths: Map<String, String> = emptyMap(),
+    val checkedInCourseIds: Set<String> = emptySet(),
+    val checkingInCourseId: String? = null,
+    val checkInMessage: String? = null
 ) {
     // Derived values, recalculated every time a new copy is made, so they can't
     // get out of sync with the fields above
@@ -71,6 +83,13 @@ data class CourseUiState(
 
     fun isEnrolled(course: Course): Boolean = course.id in enrolledCourseIds
 
+    // HW6
+    fun photoPathFor(courseId: String): String? = photoPaths[courseId]
+
+    fun isCheckedIn(courseId: String): Boolean = courseId in checkedInCourseIds
+
+    fun isCheckingIn(courseId: String): Boolean = checkingInCourseId == courseId
+
     // a prerequisite counts as satisfied if the override is on or the student
     // marked it for that course. courses with no prerequisite are always fine
     fun isPrereqSatisfied(course: Course): Boolean =
@@ -84,7 +103,10 @@ data class CourseUiState(
 // out of Room and DataStore instead of being copied into a mutable field.
 private data class NetworkState(
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    // HW6: which course is waiting on a GPS fix, and what the last attempt said
+    val checkingInCourseId: String? = null,
+    val checkInMessage: String? = null
 )
 
 // Requirement 3: the ViewModel combines the local database, the stored
@@ -100,6 +122,11 @@ private data class NetworkState(
 class CourseViewModel(
     private val repository: CourseRepository,
     private val userPreferences: UserPreferencesRepository,
+    // HW6. Both are nullable so the existing unit tests can build a ViewModel
+    // without them: a JVM test has no Play Services and no filesystem context,
+    // and the enrollment and search tests do not touch either feature.
+    private val locationHelper: LocationHelper? = null,
+    private val photoStorage: PhotoStorage? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
@@ -126,7 +153,11 @@ class CourseViewModel(
             searchQuery = query,
             enrolledCourseIds = cached.enrolledCourseIds,
             overridePrereqs = prefs.overridePrereqs,
-            satisfiedPrereqIds = cached.satisfiedPrereqIds
+            satisfiedPrereqIds = cached.satisfiedPrereqIds,
+            photoPaths = cached.photoPaths,
+            checkedInCourseIds = cached.checkedInCourseIds,
+            checkingInCourseId = network.checkingInCourseId,
+            checkInMessage = network.checkInMessage
         )
     }.stateIn(
         scope = viewModelScope,
@@ -251,6 +282,99 @@ class CourseViewModel(
         }
     }
 
+    // ---- HW6: campus check-in ----
+
+    /**
+     * Requirement 1: runs the GPS check and updates the CheckedIn badge.
+     *
+     * Called only after the permission launcher in the UI reports a grant, but
+     * LocationHelper re-checks anyway - the permission can be revoked from
+     * Settings between the grant and the call.
+     */
+    fun checkInToCourse(courseId: String) {
+        val helper = locationHelper ?: return
+        if (uiState.value.checkingInCourseId != null) return
+
+        viewModelScope.launch {
+            _networkState.update {
+                it.copy(checkingInCourseId = courseId, checkInMessage = null)
+            }
+            // getCurrentLocation waits for a fresh fix, which can take several
+            // seconds, so it runs off the main thread like every other
+            // long-running call in this ViewModel
+            val result = withContext(ioDispatcher) { helper.checkIn() }
+
+            val message = when (result) {
+                is CheckInResult.OnCampus -> {
+                    repository.setCheckedIn(courseId, true)
+                    "Checked in: you're ${result.distanceMeters.roundToInt()} m from campus."
+                }
+                is CheckInResult.OffCampus -> {
+                    // An earlier successful check-in is cleared, otherwise the
+                    // badge would keep claiming the student is on campus
+                    repository.setCheckedIn(courseId, false)
+                    "Too far from campus to check in " +
+                            "(${(result.distanceMeters / 1000).roundToInt()} km away)."
+                }
+                CheckInResult.PermissionDenied ->
+                    "Location permission is needed to verify you're on campus."
+                CheckInResult.LocationUnavailable ->
+                    "Couldn't get a location fix. Try again near a window or outdoors."
+            }
+
+            _networkState.update {
+                it.copy(checkingInCourseId = null, checkInMessage = message)
+            }
+        }
+    }
+
+    // Called when the UI has shown the message, so it isn't repeated after a
+    // rotation
+    fun onCheckInMessageShown() {
+        _networkState.update { it.copy(checkInMessage = null) }
+    }
+
+    fun onLocationPermissionDenied() {
+        _networkState.update {
+            it.copy(
+                checkingInCourseId = null,
+                checkInMessage = "Location permission denied. " +
+                        "You can enable it in Settings to use campus check-in."
+            )
+        }
+    }
+
+    // ---- HW6: verification photo ----
+
+    /**
+     * Requirement 1: attaches the image the photo picker returned.
+     *
+     * The Uri is copied into the app's own storage and the resulting path is
+     * what gets saved, not the Uri itself. See PhotoStorage for why - a picker
+     * Uri stops working once the process is killed.
+     */
+    fun attachPhoto(courseId: String, sourceUri: Uri) {
+        val storage = photoStorage ?: return
+        viewModelScope.launch {
+            val savedPath = storage.savePhotoForCourse(courseId, sourceUri)
+            if (savedPath != null) {
+                repository.setPhotoPath(courseId, savedPath)
+            } else {
+                _networkState.update {
+                    it.copy(checkInMessage = "Couldn't read that image. Try another one.")
+                }
+            }
+        }
+    }
+
+    fun removePhoto(courseId: String) {
+        val storage = photoStorage ?: return
+        viewModelScope.launch {
+            repository.setPhotoPath(courseId, null)
+            storage.deletePhotoForCourse(courseId)
+        }
+    }
+
     companion object {
         // Manual dependency injection. viewModel() can't call the constructor
         // itself anymore, because the repository needs a Context to open the
@@ -262,7 +386,9 @@ class CourseViewModel(
                         as CourseBadgeApplication
                 CourseViewModel(
                     repository = app.container.courseRepository,
-                    userPreferences = app.container.userPreferencesRepository
+                    userPreferences = app.container.userPreferencesRepository,
+                    locationHelper = app.container.locationHelper,
+                    photoStorage = app.container.photoStorage
                 )
             }
         }

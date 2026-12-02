@@ -5,6 +5,20 @@
     <!-- needed so Coil can download the instructor pictures -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- HW6: campus check-in. Declaring FINE also implies COARSE, but COARSE is
+         listed explicitly because on Android 12+ the permission dialog lets the
+         user grant only approximate location, and the request fails outright if
+         COARSE is not declared. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- The app is still usable without GPS (everything except check-in), so
+         this is not required - otherwise Play would hide it from devices
+         without location hardware. -->
+    <uses-feature
+        android:name="android.hardware.location.gps"
+        android:required="false" />
+
     <application
         android:name=".CourseBadgeApplication"
         android:allowBackup="true"

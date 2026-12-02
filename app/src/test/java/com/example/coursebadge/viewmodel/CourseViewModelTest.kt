@@ -242,6 +242,102 @@ class CourseViewModelTest {
         assertEquals(listOf("et483"), vm.uiState.value.visibleCourses.map { it.id })
     }
 
+    // ---- HW6 Requirement 2.1: enrollment toggles and search filtering ----
+
+    @Test
+    fun `enrollment toggles on and off and the credit tally follows`() = runTest(scheduler) {
+        api.responder = {
+            listOf(courseDto("et101", credits = 3), courseDto("et310", credits = 4))
+        }
+        val vm = createViewModel()
+        advanceUntilIdle()
+        assertEquals(0, vm.uiState.value.totalCredits)
+
+        vm.toggleCourseEnrollment("et101")
+        advanceUntilIdle()
+        assertEquals(setOf("et101"), vm.uiState.value.enrolledCourseIds)
+        assertEquals(3, vm.uiState.value.totalCredits)
+
+        vm.toggleCourseEnrollment("et310")
+        advanceUntilIdle()
+        assertEquals(7, vm.uiState.value.totalCredits)
+
+        // The same call toggles back off
+        vm.toggleCourseEnrollment("et101")
+        advanceUntilIdle()
+        assertEquals(setOf("et310"), vm.uiState.value.enrolledCourseIds)
+        assertEquals(4, vm.uiState.value.totalCredits)
+    }
+
+    @Test
+    fun `enrolling is blocked while a prerequisite is missing`() = runTest(scheduler) {
+        api.responder = { listOf(courseDto("et483", prerequisite = "E T 382")) }
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        val course = vm.uiState.value.courses.single()
+        assertFalse(vm.uiState.value.canEnroll(course))
+
+        vm.toggleCourseEnrollment("et483")
+        advanceUntilIdle()
+        // The guard lives in the ViewModel, not only on the disabled button,
+        // so calling it directly still must not enroll
+        assertTrue(vm.uiState.value.enrolledCourseIds.isEmpty())
+
+        vm.togglePrerequisiteStatus("et483")
+        advanceUntilIdle()
+        vm.toggleCourseEnrollment("et483")
+        advanceUntilIdle()
+        assertEquals(setOf("et483"), vm.uiState.value.enrolledCourseIds)
+    }
+
+    @Test
+    fun `search filters by title and by course code, case insensitively`() = runTest(scheduler) {
+        api.responder = {
+            listOf(
+                courseDto("et483", code = "E T 483", title = "Mobile App Programming"),
+                courseDto("et555", code = "E T 555", title = "Virtualization"),
+                courseDto("et101", code = "E T 101", title = "Intro to Engineering")
+            )
+        }
+        val vm = createViewModel()
+        advanceUntilIdle()
+        assertEquals(3, vm.uiState.value.visibleCourses.size)
+
+        vm.onSearchQueryChanged("mobile")
+        advanceUntilIdle()
+        assertEquals(listOf("et483"), vm.uiState.value.visibleCourses.map { it.id })
+
+        vm.onSearchQueryChanged("ET555")
+        advanceUntilIdle()
+        assertEquals(listOf("et555"), vm.uiState.value.visibleCourses.map { it.id })
+
+        // Filtering changes what is shown, never what is enrolled
+        vm.onSearchQueryChanged("")
+        advanceUntilIdle()
+        assertEquals(3, vm.uiState.value.visibleCourses.size)
+    }
+
+    @Test
+    fun `filtering the list does not change the credit tally`() = runTest(scheduler) {
+        api.responder = {
+            listOf(courseDto("et101", credits = 3), courseDto("et310", credits = 4))
+        }
+        val vm = createViewModel()
+        advanceUntilIdle()
+        vm.toggleCourseEnrollment("et101")
+        vm.toggleCourseEnrollment("et310")
+        advanceUntilIdle()
+        assertEquals(7, vm.uiState.value.totalCredits)
+
+        vm.onSearchQueryChanged("et101")
+        advanceUntilIdle()
+
+        assertEquals(1, vm.uiState.value.visibleCourses.size)
+        // totalCredits is computed from the full catalog, not the filtered list
+        assertEquals(7, vm.uiState.value.totalCredits)
+    }
+
     // ---- HW5: offline-first and persistence ----
 
     @Test

@@ -11,7 +11,10 @@ import androidx.room.TypeConverters
 // Abstract class, Room generates the subclass (AppDatabase_Impl) at build time.
 // exportSchema = false just means we are not writing the schema JSON to the
 // repo, which is only needed when you have to write migrations later.
-@Database(entities = [CourseEntity::class], version = 1, exportSchema = false)
+// version 2 as of HW6: CourseEntity gained photoPath and isCheckedIn. Adding a
+// column changes the schema, so the version has to go up or Room throws
+// IllegalStateException on the first open.
+@Database(entities = [CourseEntity::class], version = 2, exportSchema = false)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
 

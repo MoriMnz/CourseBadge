@@ -41,6 +41,13 @@ abstract class CourseDao {
     @Query("UPDATE courses_table SET isPrereqSatisfied = :isSatisfied WHERE id = :courseId")
     abstract suspend fun updatePrereqSatisfied(courseId: String, isSatisfied: Boolean)
 
+    // HW6: verification photo and campus check-in
+    @Query("UPDATE courses_table SET photoPath = :photoPath WHERE id = :courseId")
+    abstract suspend fun updatePhotoPath(courseId: String, photoPath: String?)
+
+    @Query("UPDATE courses_table SET isCheckedIn = :isCheckedIn WHERE id = :courseId")
+    abstract suspend fun updateCheckedIn(courseId: String, isCheckedIn: Boolean)
+
     // Turning the global override off unenrolls every course that was only
     // allowed because of it: anything with a prerequisite that the student
     // never marked as satisfied. Doing it as one UPDATE keeps the rule in a
@@ -84,16 +91,22 @@ abstract class CourseDao {
             return
         }
 
-        val existingFlags = remoteCourses.mapNotNull { incoming ->
-            getCourse(incoming.id)?.let { cached ->
-                cached.id to Pair(cached.isEnrolled, cached.isPrereqSatisfied)
-            }
+        // HW6: the photo and the check-in flag are carried over here too. Any
+        // local-only column added to CourseEntity has to be added to this copy,
+        // otherwise the next refresh quietly drops it.
+        val existingLocalState = remoteCourses.mapNotNull { incoming ->
+            getCourse(incoming.id)?.let { cached -> cached.id to cached }
         }.toMap()
 
         val merged = remoteCourses.map { incoming ->
-            val flags = existingFlags[incoming.id]
-            if (flags == null) incoming
-            else incoming.copy(isEnrolled = flags.first, isPrereqSatisfied = flags.second)
+            val cached = existingLocalState[incoming.id]
+            if (cached == null) incoming
+            else incoming.copy(
+                isEnrolled = cached.isEnrolled,
+                isPrereqSatisfied = cached.isPrereqSatisfied,
+                photoPath = cached.photoPath,
+                isCheckedIn = cached.isCheckedIn
+            )
         }
 
         deleteCoursesNotIn(merged.map { it.id })

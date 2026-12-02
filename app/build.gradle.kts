@@ -23,9 +23,21 @@ android {
 
     buildTypes {
         release {
+            // HW6 Requirement 3: turn R8 on. This shrinks unused code and
+            // obfuscates names, which is why proguard-rules.pro has to keep
+            // the classes that are only ever looked up by name at runtime
+            // (Room entities, Retrofit DTOs) - see that file.
+            //
+            // AGP 9 replaced isMinifyEnabled with this optimization block.
             optimization {
-                enable = false
+                enable = true
             }
+            proguardFiles(
+                // The -optimize variant is the same default ruleset with R8's
+                // optimizations left on
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
     compileOptions {
@@ -60,6 +72,8 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.datastore.preferences)
+    // HW6: FusedLocationProviderClient for the campus check-in
+    implementation(libs.play.services.location)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.androidx.compose.bom))

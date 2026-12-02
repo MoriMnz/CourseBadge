@@ -35,7 +35,17 @@ data class CourseEntity(
     val instructorImageUrl: String,
     // Local-only state, never overwritten by the server
     val isEnrolled: Boolean = false,
-    val isPrereqSatisfied: Boolean = false
+    val isPrereqSatisfied: Boolean = false,
+    // HW6: both of these are device state, so they belong in the same place as
+    // the enrollment flags - written locally, preserved across a refresh, and
+    // still there after the app is force-closed.
+    //
+    // photoPath is a file inside the app's own storage, not the Uri the photo
+    // picker handed back. A picker Uri is a temporary grant that dies with the
+    // process, so storing it would give a broken image on the next launch. The
+    // ViewModel copies the picked image into filesDir and stores that path.
+    val photoPath: String? = null,
+    val isCheckedIn: Boolean = false
 )
 
 // Room stores primitives, so a List<String> needs a converter. The tags are
